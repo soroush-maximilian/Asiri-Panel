@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+.boot_time
+.pytest_cache/
+.DS_Store
