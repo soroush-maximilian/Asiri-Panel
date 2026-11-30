@@ -1,10 +1,16 @@
-# --- Aether tunnel client (pinned release, sha256-verified) -------------------
-FROM debian:bookworm-slim AS aether
+# ASiRi panel (Next.js web panel) + prebuilt Aether binary.
+# Build context: repository root.
+FROM node:22-bookworm-slim
+
 ARG TARGETARCH
+# Pinned upstream release (never :latest). Override with --build-arg AETHER_VERSION=vX.Y.Z
 ARG AETHER_VERSION=v1.5.0
+
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates tar gzip && \
+    apt-get install -y --no-install-recommends curl ca-certificates tar gzip unzip && \
     rm -rf /var/lib/apt/lists/*
+
+# Download the official static (musl) release and verify its checksum.
 RUN set -eux; \
     case "$TARGETARCH" in \
       amd64) A=x86_64 ;; \
@@ -19,40 +25,28 @@ RUN set -eux; \
     echo "$exp  /tmp/$f" | sha256sum -c -; \
     mkdir -p /opt/aether; \
     tar -xzf "/tmp/$f" -C /opt/aether; \
-    chmod +x /opt/aether/aether
+    chmod +x /opt/aether/aether; \
+    rm -f /tmp/aether-linux-*
 
-# The MTProto proxy binary is lifted from the upstream image, which is a
-# `scratch` image containing a single static binary at /mtg.
-FROM nineseconds/mtg:2.2.8 AS mtg
+# The in-panel installer reuses the same pinned release.
+ENV AETHER_VERSION=${AETHER_VERSION}
+ENV AETHER_BIN=/opt/aether/aether
 
-FROM python:3.11-slim
-
-ARG AETHER_VERSION=v1.5.0
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    MTPROXY_BIN=/usr/local/bin/mtg \
-    AETHER_BIN=/usr/local/bin/aether \
-    AETHER_VERSION=${AETHER_VERSION}
+RUN corepack enable && corepack prepare pnpm@10 --activate
 
 WORKDIR /app
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY web/package.json ./web/package.json
+RUN pnpm install --frozen-lockfile
 
-COPY --from=mtg /mtg /usr/local/bin/mtg
-COPY --from=aether /opt/aether/aether /usr/local/bin/aether
+COPY web ./web
+RUN pnpm --filter asiri-panel-web build
 
-COPY requirements.txt .
-RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
+ENV NODE_ENV=production
+ENV PORT=3000
+EXPOSE 3000
 
-COPY . .
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/healthz" || exit 1
 
-RUN mkdir -p /data && /usr/local/bin/mtg --version && /usr/local/bin/aether --version || true
-
-# 8080 serves the panel over HTTP; 443 is the MTProto proxy, which Railway
-# exposes separately via TCP Proxy. Aether's SOCKS5 listens on 127.0.0.1 only.
-EXPOSE 8080 443
-
-# /health is public and returns HTTP 503 when the database is unreachable.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD python -c "import os,sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:%s/health' % os.environ.get('PORT','8080'), timeout=4).status == 200 else 1)"
-
-CMD ["python", "main.py"]
+# server.mjs = next start + WebSocket upgrade hook for the VLESS/Trojan inbound.
+CMD ["sh", "-c", "pnpm --filter asiri-panel-web start"]
